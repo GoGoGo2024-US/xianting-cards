@@ -1,6 +1,6 @@
 // 闲庭纸牌 — Service Worker（网络优先 + 离线缓存回退，确保更新即时生效且断网可玩）
 
-const CACHE_NAME = 'xianting-cards-v2';
+const CACHE_NAME = 'xianting-cards-v3';
 
 const ASSETS = [
   './',

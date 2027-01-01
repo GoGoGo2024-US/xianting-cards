@@ -41,10 +41,14 @@ import {
 } from './shengji-ai.js';
 
 const SPEED_CFG = {
-  slow: { deal: 125, bid: 780, bury: 1100, ai: 760, trick: 1550 },
-  normal: { deal: 85, bid: 560, bury: 820, ai: 500, trick: 1150 },
-  fast: { deal: 50, bid: 340, bury: 480, ai: 260, trick: 760 },
+  slow: { deal: 800, dealBidPause: 1700, bid: 1400, bury: 1300, ai: 820, trick: 1650 },
+  normal: { deal: 550, dealBidPause: 1350, bid: 1100, bury: 1050, ai: 540, trick: 1200 },
+  fast: { deal: 300, dealBidPause: 900, bid: 700, bury: 600, ai: 300, trick: 800 },
 };
+
+function bidKey(b) {
+  return `${b.suit}-${b.count}-${b.jokerRank || 0}`;
+}
 
 function suitBadgeHtml(suit) {
   if (!suit) return '待定';
@@ -65,6 +69,12 @@ export class ShengjiUI {
     this.swipe = null;
     this.calloutTimer = null;
     this.resizeObs = null;
+    this._lastHandKey = '';
+    this._lastHandW = 0;
+    this._lastBtnsKey = '';
+    this._lastStatusHtml = '';
+    this._lastMeKey = '';
+    this._arenaKeys = ['', '', '', ''];
 
     this._onSwipeMove = this._handleSwipeMove.bind(this);
     this._onSwipeEnd = this._handleSwipeEnd.bind(this);
@@ -235,12 +245,59 @@ export class ShengjiUI {
     });
 
     this.el.handWrap.addEventListener('pointerdown', (e) => this._handleSwipeStart(e));
+    // 阻止 iOS/iPadOS Safari 在手牌区触控/滑动时触发整页橡皮筋回弹
+    this.el.handWrap.addEventListener('touchmove', (e) => {
+      if (e.cancelable) e.preventDefault();
+    }, { passive: false });
+
+    // 操作栏事件委托（配合原地更新，避免发牌/选牌时销毁按钮导致丢点击或抖动）
+    this.el.actionBar.addEventListener('click', (e) => {
+      const bidBtn = e.target.closest('[data-bid-key]');
+      if (bidBtn && !bidBtn.disabled) {
+        this._userBid(bidBtn.dataset.bidKey);
+        return;
+      }
+      const btn = e.target.closest('[data-sj]');
+      if (!btn || btn.disabled) return;
+      const act = btn.dataset.sj;
+      if (act === 'deal-all') this._dealAllNow();
+      else if (act === 'toggle-pause') this._toggleDealPause();
+      else if (act === 'pass-bid') { audio.play('click'); this._userPassBid(); }
+      else if (act === 'auto-bury') this._userAutoBury();
+      else if (act === 'confirm-bury') this._userConfirmBury();
+      else if (act === 'hint') this._userHint();
+      else if (act === 'play') this._userPlay();
+      else if (act === 'clear') {
+        this.selected.clear();
+        audio.play('click');
+        this._renderActions();
+        this._syncHandSelection();
+      } else if (act === 'show-end') this._openRoundEndModal();
+      else if (act === 'next-round') this._nextRound();
+    });
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObs = new ResizeObserver(() => {
-        if (this.active && this.state) this._renderHand();
+      this.resizeObs = new ResizeObserver((entries) => {
+        if (!this.active || !this.state) return;
+        const w = entries[0]?.contentRect?.width ?? this.el.handWrap.clientWidth;
+        if (w >= 100 && Math.abs(w - this._lastHandW) >= 1) {
+          this._renderHand();
+        }
       });
       this.resizeObs.observe(this.el.handWrap);
+    }
+  }
+
+  _resetRenderCaches() {
+    this._lastHandKey = null;
+    this._lastBtnsKey = null;
+    this._lastStatusHtml = null;
+    this._lastMeKey = null;
+    this._arenaKeys = [null, null, null, null];
+    if (this.el?.plays) {
+      for (const s of [0, 1, 2, 3]) {
+        if (this.el.plays[s]) this.el.plays[s].innerHTML = '';
+      }
     }
   }
 
@@ -251,6 +308,11 @@ export class ShengjiUI {
       this.runToken++;
       window.addEventListener('resize', this._onResize);
       document.addEventListener('visibilitychange', this._onVisChange);
+      if (this.state) {
+        requestAnimationFrame(() => {
+          if (this.active && this.state) this._renderHand();
+        });
+      }
     } else {
       this.runToken++;
       this._clearTimers();
@@ -309,6 +371,10 @@ export class ShengjiUI {
       phase: 'dealing',
       drawOrder: deal.drawOrder,
       dealIdx: 0,
+      dealPaused: false,
+      seenUserBidKeys: [],
+      aiBidHoldUntil: 0,
+      aiBidReadyAt: {},
       hands: [[], [], [], []],
       bottom: deal.bottom,
       bottomNewIds: [],
@@ -330,11 +396,12 @@ export class ShengjiUI {
       roundRecorded: false,
     };
 
+    this._resetRenderCaches();
     audio.play('shuffle');
     this._hideCallout();
     this._persist();
     this.render();
-    this._schedule(() => this._stepDeal(), 180);
+    this._schedule(() => this._stepDeal(), 280);
   }
 
   resume() {
@@ -349,11 +416,16 @@ export class ShengjiUI {
     this.state = {
       ...saved,
       rules: { ...this._currentRules(), ...(saved.rules || {}) },
+      dealPaused: Boolean(saved.dealPaused),
+      seenUserBidKeys: Array.isArray(saved.seenUserBidKeys) ? saved.seenUserBidKeys : [],
+      aiBidHoldUntil: Number(saved.aiBidHoldUntil) || 0,
+      aiBidReadyAt: saved.aiBidReadyAt && typeof saved.aiBidReadyAt === 'object' ? saved.aiBidReadyAt : {},
       bidHistory: Array.isArray(saved.bidHistory) ? saved.bidHistory : [],
       bidAiQueue: Array.isArray(saved.bidAiQueue) ? saved.bidAiQueue : [],
       trickHistory: Array.isArray(saved.trickHistory) ? saved.trickHistory : [],
       bottomNewIds: Array.isArray(saved.bottomNewIds) ? saved.bottomNewIds : [],
     };
+    this._resetRenderCaches();
     this._hideCallout();
     this.render();
     this._continuePhase();
@@ -364,9 +436,9 @@ export class ShengjiUI {
     if (!st || !this.active) return;
     const sp = this._speed();
     if (st.phase === 'dealing') {
-      this._schedule(() => this._stepDeal(), sp.deal);
+      if (!st.dealPaused) this._schedule(() => this._stepDeal(), sp.deal);
     } else if (st.phase === 'bidding') {
-      if (!st.bidWaitUser) this._schedule(() => this._stepBidding(), 220);
+      if (!st.bidWaitUser) this._schedule(() => this._stepBidding(), Math.min(600, sp.bid));
     } else if (st.phase === 'burying') {
       if (st.dealerSeat !== 0) this._schedule(() => this._doAiBury(), sp.bury);
     } else if (st.phase === 'playing') {
@@ -414,7 +486,7 @@ export class ShengjiUI {
 
   _stepDeal() {
     const st = this.state;
-    if (!st || st.phase !== 'dealing') return;
+    if (!st || st.phase !== 'dealing' || st.dealPaused) return;
     if (st.dealIdx >= 25) {
       this._enterBidding();
       return;
@@ -424,30 +496,72 @@ export class ShengjiUI {
       st.hands[s].push(st.drawOrder[base + s]);
     }
     st.dealIdx += 1;
-    if (st.dealIdx % 2 === 1) audio.play('deal');
+    audio.play('deal');
 
-    // 轮转顺序检查 AI 亮主/反主，避免固定偏袒东家
-    const order = [1, 2, 3];
-    const rot = st.dealIdx % 3;
-    for (let i = 0; i < 3; i++) {
-      const s = order[(i + rot) % 3];
-      const b = chooseBid(st.hands[s], s, st.level, st.currentBid, {
-        tier: this._tierOf(s),
-        isFirstRound: st.isFirstRound,
-        dealerSeat: st.dealerSeat,
-        isFinalWindow: false,
-      });
-      if (b) {
-        this._applyBid(b);
-        break;
+    // 若玩家刚摸到新的可亮/可反/可加固牌，留出 3 张牌的看牌与反应缓冲，避免 AI 瞬间抢亮
+    const userBids = getValidBids(st.hands[0], 0, st.level, st.currentBid);
+    const seen = new Set(st.seenUserBidKeys || []);
+    let gotNewUserBid = false;
+    for (const ub of userBids) {
+      const k = bidKey(ub);
+      if (!seen.has(k)) {
+        seen.add(k);
+        gotNewUserBid = true;
+      }
+    }
+    if (gotNewUserBid) {
+      st.seenUserBidKeys = Array.from(seen);
+      st.aiBidHoldUntil = Math.max(st.aiBidHoldUntil || 0, st.dealIdx + 3);
+    }
+
+    // 轮转顺序检查 AI 亮主/反主，并加入拟人化 2 张牌思考延迟，避免 0ms 抢跑
+    let bidHappened = false;
+    const minAiDeal = st.isFirstRound ? 8 : 11;
+    if (st.dealIdx >= minAiDeal && st.dealIdx >= (st.aiBidHoldUntil || 0)) {
+      const order = [1, 2, 3];
+      const rot = st.dealIdx % 3;
+      const ready = st.aiBidReadyAt || (st.aiBidReadyAt = {});
+      for (let i = 0; i < 3; i++) {
+        const s = order[(i + rot) % 3];
+        const b = chooseBid(st.hands[s], s, st.level, st.currentBid, {
+          tier: this._tierOf(s),
+          isFirstRound: st.isFirstRound,
+          dealerSeat: st.dealerSeat,
+          isFinalWindow: false,
+        });
+        if (!b) {
+          delete ready[s];
+          continue;
+        }
+        if (ready[s] == null) {
+          ready[s] = st.dealIdx + 2;
+        } else if (st.dealIdx >= ready[s]) {
+          this._applyBid(b);
+          bidHappened = true;
+          break;
+        }
       }
     }
 
     this.render();
+    const sp = this._speed();
     if (st.dealIdx >= 25) {
       this._enterBidding();
     } else {
-      this._schedule(() => this._stepDeal(), this._speed().deal);
+      this._schedule(() => this._stepDeal(), bidHappened ? sp.dealBidPause : sp.deal);
+    }
+  }
+
+  _toggleDealPause() {
+    const st = this.state;
+    if (!st || st.phase !== 'dealing') return;
+    audio.play('click');
+    st.dealPaused = !st.dealPaused;
+    this._clearTimers();
+    this._persist();
+    this._renderActions();
+    if (!st.dealPaused) {
+      this._schedule(() => this._stepDeal(), Math.min(320, this._speed().deal));
     }
   }
 
@@ -455,6 +569,7 @@ export class ShengjiUI {
     const st = this.state;
     if (!st || st.phase !== 'dealing') return;
     this._clearTimers();
+    st.dealPaused = false;
     while (st.dealIdx < 25) {
       const base = st.dealIdx * 4;
       for (let s = 0; s < 4; s++) {
@@ -470,8 +585,9 @@ export class ShengjiUI {
     const st = this.state;
     st.currentBid = bid;
     st.bidHistory.push(bid);
+    st.aiBidReadyAt = {};
     audio.play('trump');
-    this._showCallout(`${SEAT_NAMES[bid.seat]} ${bid.action} ${formatBidLabel(bid, st.level)}`, 'gold', 1300);
+    this._showCallout(`${SEAT_NAMES[bid.seat]} ${bid.action} ${formatBidLabel(bid, st.level)}`, 'gold', 1750);
   }
 
   // ---------------- 阶段 2：最终亮主 / 反主确认 ----------------
@@ -479,11 +595,12 @@ export class ShengjiUI {
   _enterBidding() {
     const st = this.state;
     st.phase = 'bidding';
+    st.dealPaused = false;
     st.bidAiQueue = [1, 2, 3];
     st.bidUserPassed = false;
     const userBids = getValidBids(st.hands[0], 0, st.level, st.currentBid);
-    // 若尚未有人亮主且玩家可亮主，优先等待玩家选择（绝不抢跑）
-    if (!st.currentBid && userBids.length > 0) {
+    // 发完牌后若玩家可亮主、加固或反主，优先不限时等待玩家决定（绝不抢跑）
+    if (userBids.length > 0) {
       st.bidWaitUser = true;
       this._persist();
       this.render();
@@ -492,7 +609,7 @@ export class ShengjiUI {
     st.bidWaitUser = false;
     this._persist();
     this.render();
-    this._schedule(() => this._stepBidding(), 260);
+    this._schedule(() => this._stepBidding(), this._speed().bid);
   }
 
   _stepBidding() {
@@ -534,11 +651,11 @@ export class ShengjiUI {
     this._finishBidding();
   }
 
-  _userBid(idx) {
+  _userBid(key) {
     const st = this.state;
     if (!st || (st.phase !== 'dealing' && st.phase !== 'bidding')) return;
     const valid = getValidBids(st.hands[0], 0, st.level, st.currentBid);
-    const bid = valid[idx];
+    const bid = valid.find((b) => bidKey(b) === key);
     if (!bid) return;
     this._applyBid(bid);
     if (st.phase === 'bidding') {
@@ -550,8 +667,13 @@ export class ShengjiUI {
       this.render();
       this._schedule(() => this._stepBidding(), this._speed().bid);
     } else {
+      // 发牌中玩家亮主/反主后稍作停顿，方便看清重新理顺的主牌
+      this._clearTimers();
       this._persist();
       this.render();
+      if (!st.dealPaused) {
+        this._schedule(() => this._stepDeal(), this._speed().dealBidPause);
+      }
     }
   }
 
@@ -1041,28 +1163,66 @@ export class ShengjiUI {
     `;
   }
 
+  _setArenaSlot(seat, cards, { showPoints = true, isWinner = false, tag = null } = {}) {
+    const slot = this.el.plays[seat];
+    if (!cards || !cards.length) {
+      if (this._arenaKeys[seat] !== '') {
+        slot.innerHTML = '';
+        this._arenaKeys[seat] = '';
+      }
+      return;
+    }
+    const st = this.state;
+    const tr = st.trumpSuit || st.currentBid?.suit || 'NT';
+    const showPt = showPoints && storage.prefs.sjShowPoints;
+    const key = `${cards.map((c) => c.id).join(',')}|${tag || ''}|${showPt ? 1 : 0}|${tr}|${st.level}`;
+    if (this._arenaKeys[seat] !== key) {
+      slot.innerHTML = this._renderMiniCards(cards, { showPoints, isWinner, tag });
+      this._arenaKeys[seat] = key;
+      return;
+    }
+    // 同一手牌已停留在桌面：仅原地切换“大”皇冠，避免重复播放入场缩放动画
+    const stack = slot.querySelector('.sj-play-stack');
+    if (!stack) return;
+    stack.classList.toggle('is-win', isWinner);
+    const crown = stack.querySelector('.play-crown');
+    if (isWinner && !crown) {
+      stack.insertAdjacentHTML('beforeend', `<span class="play-crown" title="当前最大">${uiIcon('crown', 12)}大</span>`);
+    } else if (!isWinner && crown) {
+      crown.remove();
+    }
+  }
+
   _renderArena() {
     const st = this.state;
-    for (const s of [0, 1, 2, 3]) this.el.plays[s].innerHTML = '';
-
     // 亮主/反主阶段，在亮主家位置展示亮出的牌
     if ((st.phase === 'dealing' || st.phase === 'bidding') && st.currentBid?.cards) {
-      this.el.plays[st.currentBid.seat].innerHTML = this._renderMiniCards(st.currentBid.cards, {
-        showPoints: false,
-        tag: st.currentBid.action,
-      });
+      for (const s of [0, 1, 2, 3]) {
+        if (s === st.currentBid.seat) {
+          this._setArenaSlot(s, st.currentBid.cards, { showPoints: false, tag: st.currentBid.action });
+        } else {
+          this._setArenaSlot(s, null);
+        }
+      }
       return;
     }
 
     const tr = st.currentTrick;
-    if (!tr || !tr.plays.length) return;
+    if (!tr || !tr.plays.length) {
+      for (const s of [0, 1, 2, 3]) this._setArenaSlot(s, null);
+      return;
+    }
     const win = determineTrickWinner(tr.plays, tr.leadSpec, st.level, st.trumpSuit);
-    tr.plays.forEach((p, idx) => {
-      this.el.plays[p.seat].innerHTML = this._renderMiniCards(p.cards, {
-        isWinner: win.winnerSeat === p.seat,
-        tag: tr.tags?.[idx] || null,
-      });
-    });
+    const bySeat = {};
+    tr.plays.forEach((p, idx) => { bySeat[p.seat] = { cards: p.cards, tag: tr.tags?.[idx] || null }; });
+    for (const s of [0, 1, 2, 3]) {
+      const info = bySeat[s];
+      if (info) {
+        this._setArenaSlot(s, info.cards, { isWinner: win.winnerSeat === s, tag: info.tag });
+      } else {
+        this._setArenaSlot(s, null);
+      }
+    }
   }
 
   _selectionPreview() {
@@ -1070,7 +1230,7 @@ export class ShengjiUI {
     const chosen = st.hands[0].filter((c) => this.selected.has(c.id));
     const isLead = !st.currentTrick || st.currentTrick.plays.length === 0;
     if (isLead) {
-      if (!chosen.length) return '轮到你首出（可点击或滑动选牌）';
+      if (!chosen.length) return '轮到你首出（点击或滑动选牌）';
       const spec = decomposeSameSuit(chosen, st.level, st.trumpSuit);
       if (!spec) return `已选 ${chosen.length} 张 · 不可混花色`;
       return `已选：${spec.label}（${chosen.length} 张）`;
@@ -1085,97 +1245,136 @@ export class ShengjiUI {
     const st = this.state;
     const cfg = getSjDiff(st.diff);
     const bar = this.el.actionBar;
-    const meDealer = st.dealerSeat === 0 ? '<span class="seat-dealer">庄</span>' : '';
-    const meTurn = (st.phase === 'playing' && st.turn === 0) || (st.phase === 'burying' && st.dealerSeat === 0) || (st.phase === 'bidding' && st.bidWaitUser);
-    const meChip = `<div class="sj-me${meTurn ? ' is-turn' : ''}"><span>你</span>${meDealer}<small>${st.hands[0].length}张</small></div>`;
+    const isBidPhase = st.phase === 'dealing' || st.phase === 'bidding';
+    bar.classList.toggle('is-bid-phase', isBidPhase);
 
-    const bidBtnsHtml = (bids) => bids.map((b, i) => {
+    // 首次挂载固定三个子槽位，后续仅原地更新变化部分
+    let meEl = bar.querySelector('.sj-me');
+    let statusEl = bar.querySelector('.sj-status');
+    let btnsEl = bar.querySelector('.sj-btns');
+    if (!meEl || !statusEl || !btnsEl) {
+      bar.innerHTML = '<div class="sj-me"></div><div class="sj-status"></div><div class="sj-btns"></div>';
+      meEl = bar.querySelector('.sj-me');
+      statusEl = bar.querySelector('.sj-status');
+      btnsEl = bar.querySelector('.sj-btns');
+      this._lastMeKey = '';
+      this._lastStatusHtml = '';
+      this._lastBtnsKey = '';
+    }
+
+    const meTurn = (st.phase === 'playing' && st.turn === 0) || (st.phase === 'burying' && st.dealerSeat === 0) || (st.phase === 'bidding' && st.bidWaitUser);
+    const meKey = `${meTurn ? 1 : 0}|${st.dealerSeat === 0 ? 1 : 0}|${st.hands[0].length}`;
+    if (meKey !== this._lastMeKey) {
+      meEl.className = `sj-me${meTurn ? ' is-turn' : ''}`;
+      meEl.innerHTML = `<span>你</span>${st.dealerSeat === 0 ? '<span class="seat-dealer">庄</span>' : ''}<small>${st.hands[0].length}张</small>`;
+      this._lastMeKey = meKey;
+    }
+
+    const bidBtnsHtml = (bids) => bids.map((b) => {
       const lbl = b.suit === 'NT'
         ? `${b.action} ${b.jokerRank === 16 ? '双大王' : '双小王'}`
         : `${b.action} ${suitBadgeHtml(b.suit)}${b.count === 2 ? rankLabel(st.level).repeat(2) : rankLabel(st.level)}`;
-      return `<button type="button" class="btn btn-bid" data-bid="${i}">${lbl}</button>`;
+      return `<button type="button" class="btn btn-bid" data-bid-key="${bidKey(b)}">${lbl}</button>`;
     }).join('');
 
     let statusHtml = '';
+    let btnsKey = '';
     let btnsHtml = '';
+    let syncDisabled = null;
 
     if (st.phase === 'dealing') {
       const bids = getValidBids(st.hands[0], 0, st.level, st.currentBid);
-      statusHtml = `正在发牌 ${st.dealIdx}/25…`;
-      btnsHtml = `${bidBtnsHtml(bids)}<button type="button" class="btn btn-table" data-sj="deal-all">${uiIcon('fast', 15)}<span>一键发完</span></button>`;
+      const paused = Boolean(st.dealPaused);
+      statusHtml = paused
+        ? `已暂停发牌 ${st.dealIdx}/25（可看牌或亮主）`
+        : (bids.length ? `正在发牌 ${st.dealIdx}/25 · 可亮主` : `正在发牌 ${st.dealIdx}/25…`);
+      btnsKey = `deal|${bids.map((b) => `${bidKey(b)}:${b.action}`).join(',')}|${paused ? 'p' : 'r'}`;
+      btnsHtml = `${bidBtnsHtml(bids)}<button type="button" class="btn btn-table" data-sj="toggle-pause">${uiIcon(paused ? 'play' : 'pause', 14)}<span>${paused ? '继续' : '暂停'}</span></button><button type="button" class="btn btn-table" data-sj="deal-all">${uiIcon('fast', 15)}<span>一键发完</span></button>`;
     } else if (st.phase === 'bidding') {
       if (st.bidWaitUser) {
         const bids = getValidBids(st.hands[0], 0, st.level, st.currentBid);
         const passLbl = !st.currentBid ? '不亮 / 过' : (st.currentBid.seat === 0 ? '不加固 / 开始' : '不反 / 过');
         statusHtml = !st.currentBid ? '请选择是否亮主（不限时）' : `当前 ${SEAT_NAMES[st.currentBid.seat]} ${formatBidLabel(st.currentBid, st.level)}，是否操作？`;
+        btnsKey = `bid-wait|${bids.map((b) => `${bidKey(b)}:${b.action}`).join(',')}|${passLbl}`;
         btnsHtml = `${bidBtnsHtml(bids)}<button type="button" class="btn btn-table" data-sj="pass-bid">${passLbl}</button>`;
       } else {
         statusHtml = '等待他家确认是否亮主/反主…';
+        btnsKey = 'bid-ai';
       }
     } else if (st.phase === 'burying') {
       if (st.dealerSeat === 0) {
         const chosen = st.hands[0].filter((c) => this.selected.has(c.id));
         const pts = sumPoints(chosen);
         const cnt = chosen.length;
-        const extra = cnt > 8 ? `（多选 ${cnt - 8} 张）` : '';
+        const extra = cnt > 8 ? `（多 ${cnt - 8}）` : '';
         statusHtml = `埋底：已选 <b>${cnt}/8</b> 张${extra} · 含 <b>${pts}</b> 分`;
+        btnsKey = `bury-me|${cfg.allowAutoBury ? 1 : 0}`;
         btnsHtml = `
           ${cfg.allowAutoBury ? '<button type="button" class="btn btn-table" data-sj="auto-bury">推荐埋底</button>' : ''}
-          <button type="button" class="btn btn-table" data-sj="clear" ${cnt === 0 ? 'disabled' : ''}>重选</button>
-          <button type="button" class="btn btn-primary" data-sj="confirm-bury" ${cnt !== 8 ? 'disabled' : ''}>确认埋底</button>
+          <button type="button" class="btn btn-table" data-sj="clear">重选</button>
+          <button type="button" class="btn btn-primary" data-sj="confirm-bury">确认埋底</button>
         `;
+        syncDisabled = () => {
+          const clr = btnsEl.querySelector('[data-sj="clear"]');
+          const ok = btnsEl.querySelector('[data-sj="confirm-bury"]');
+          if (clr) clr.disabled = cnt === 0;
+          if (ok) ok.disabled = cnt !== 8;
+        };
       } else {
         statusHtml = `${SEAT_NAMES[st.dealerSeat]}正在埋底…`;
+        btnsKey = 'bury-ai';
       }
     } else if (st.phase === 'playing') {
       if (st.turn === 0) {
         const cnt = this.selected.size;
         statusHtml = this._selectionPreview();
+        btnsKey = `play-me|${cfg.allowHint ? 1 : 0}`;
         btnsHtml = `
           ${cfg.allowHint ? `<button type="button" class="btn btn-table" data-sj="hint">${uiIcon('hint', 15)}<span>提示</span></button>` : ''}
-          <button type="button" class="btn btn-table" data-sj="clear" ${cnt === 0 ? 'disabled' : ''}>重选</button>
-          <button type="button" class="btn btn-primary" data-sj="play" ${cnt === 0 ? 'disabled' : ''}>出牌</button>
+          <button type="button" class="btn btn-table" data-sj="clear">重选</button>
+          <button type="button" class="btn btn-primary" data-sj="play">出牌</button>
         `;
+        syncDisabled = () => {
+          const clr = btnsEl.querySelector('[data-sj="clear"]');
+          const play = btnsEl.querySelector('[data-sj="play"]');
+          if (clr) clr.disabled = cnt === 0;
+          if (play) play.disabled = cnt === 0;
+        };
       } else {
+        const cnt = this.selected.size;
         statusHtml = `${SEAT_NAMES[st.turn]}思考中…`;
-        if (this.selected.size > 0) {
-          btnsHtml = `<button type="button" class="btn btn-table btn-sm" data-sj="clear">取消预选 (${this.selected.size})</button>`;
+        btnsKey = cnt > 0 ? 'play-ai-pre' : 'play-ai-none';
+        if (cnt > 0) {
+          btnsHtml = `<button type="button" class="btn btn-table btn-sm" data-sj="clear">取消预选 (${cnt})</button>`;
+          syncDisabled = () => {
+            const clr = btnsEl.querySelector('[data-sj="clear"]');
+            if (clr) clr.textContent = `取消预选 (${cnt})`;
+          };
         }
       }
     } else if (st.phase === 'trickPause') {
       const w = st.pendingTrickWin;
       statusHtml = w ? `${SEAT_NAMES[w.winnerSeat]}大${w.trickPts ? `（${w.trickPts} 分）` : ''} · 点桌面继续` : '本轮结束…';
+      btnsKey = 'trick-pause';
     } else if (st.phase === 'roundEnd') {
       statusHtml = st.outcome ? st.outcome.title : '本局结束';
+      const nextLbl = st.outcome?.matchWon ? '再开一场' : '下一局';
+      btnsKey = `end|${nextLbl}`;
       btnsHtml = `
         <button type="button" class="btn btn-table" data-sj="show-end">查看结算</button>
-        <button type="button" class="btn btn-primary" data-sj="next-round">${st.outcome?.matchWon ? '再开一场' : '下一局'}</button>
+        <button type="button" class="btn btn-primary" data-sj="next-round">${nextLbl}</button>
       `;
     }
 
-    bar.innerHTML = `
-      ${meChip}
-      <div class="sj-status">${statusHtml}</div>
-      <div class="sj-btns">${btnsHtml}</div>
-    `;
-
-    bar.querySelectorAll('[data-bid]').forEach((b) => {
-      b.addEventListener('click', () => this._userBid(Number(b.dataset.bid)));
-    });
-    bar.querySelector('[data-sj="deal-all"]')?.addEventListener('click', () => this._dealAllNow());
-    bar.querySelector('[data-sj="pass-bid"]')?.addEventListener('click', () => { audio.play('click'); this._userPassBid(); });
-    bar.querySelector('[data-sj="auto-bury"]')?.addEventListener('click', () => this._userAutoBury());
-    bar.querySelector('[data-sj="confirm-bury"]')?.addEventListener('click', () => this._userConfirmBury());
-    bar.querySelector('[data-sj="hint"]')?.addEventListener('click', () => this._userHint());
-    bar.querySelector('[data-sj="play"]')?.addEventListener('click', () => this._userPlay());
-    bar.querySelector('[data-sj="clear"]')?.addEventListener('click', () => {
-      this.selected.clear();
-      audio.play('click');
-      this._renderActions();
-      this._renderHand();
-    });
-    bar.querySelector('[data-sj="show-end"]')?.addEventListener('click', () => this._openRoundEndModal());
-    bar.querySelector('[data-sj="next-round"]')?.addEventListener('click', () => this._nextRound());
+    if (statusHtml !== this._lastStatusHtml) {
+      statusEl.innerHTML = statusHtml;
+      this._lastStatusHtml = statusHtml;
+    }
+    if (btnsKey !== this._lastBtnsKey) {
+      btnsEl.innerHTML = btnsHtml;
+      this._lastBtnsKey = btnsKey;
+    }
+    if (syncDisabled) syncDisabled();
   }
 
   /** 按花色边界将手牌均衡拆分为 targetRows 排（尽量不拆散同门与对子） */
@@ -1232,19 +1431,23 @@ export class ShengjiUI {
     return rows;
   }
 
+  _syncHandSelection() {
+    this.el.handWrap.querySelectorAll('.sj-card').forEach((el) => {
+      const id = Number(el.dataset.cid);
+      const sel = this.selected.has(id);
+      el.classList.toggle('is-selected', sel);
+      el.setAttribute('aria-pressed', String(sel));
+    });
+  }
+
   _renderHand() {
     const st = this.state;
     const wrap = this.el.handWrap;
-    const tr = st.trumpSuit || st.currentBid?.suit || 'NT';
-    const sorted = sortHand(st.hands[0], st.level, tr);
-    if (!sorted.length) {
-      wrap.innerHTML = '';
-      wrap.style.height = '18px';
-      return;
-    }
+    const wrapW = Math.round(wrap.clientWidth || wrap.getBoundingClientRect().width || 0);
+    if (wrapW < 100) return;
+    this._lastHandW = wrapW;
 
-    const rect = wrap.getBoundingClientRect();
-    const availW = Math.max(280, (rect.width || window.innerWidth) - 16);
+    const availW = Math.max(280, wrapW - 16);
     const isPhone = availW < 520;
     const isShortH = window.innerHeight < 700;
     const large = storage.prefs.largeText;
@@ -1254,6 +1457,26 @@ export class ShengjiUI {
     const groupGap = isPhone ? 6 : 16;
     const minStep = isPhone ? (large ? 25 : 23) : (large ? 32 : 28);
     const maxStep = isPhone ? 34 : 44;
+    const lift = isPhone ? 11 : 14;
+    const topPad = lift + 4;
+
+    // 发牌/亮主阶段预先保留 25 张牌所需排数高度，防止发牌中途亮主按钮突然向上跳动
+    const isDealOrBid = st.phase === 'dealing' || st.phase === 'bidding';
+    const est25Step = (availW - cardW - 4 * groupGap) / 24;
+    const minRows = isDealOrBid ? (est25Step < minStep ? 2 : 1) : 1;
+
+    const tr = st.trumpSuit || st.currentBid?.suit || 'NT';
+    const sorted = sortHand(st.hands[0], st.level, tr);
+    if (!sorted.length) {
+      const rowOverlapEmpty = Math.round(cardH * 0.62);
+      const emptyH = isDealOrBid ? (topPad + cardH + (minRows - 1) * rowOverlapEmpty + 6) : 18;
+      if (this._lastHandKey !== `empty|${emptyH}`) {
+        wrap.innerHTML = '';
+        wrap.style.height = `${emptyH}px`;
+        this._lastHandKey = `empty|${emptyH}`;
+      }
+      return;
+    }
 
     const countGaps = (cards) => {
       let g = 0;
@@ -1277,12 +1500,22 @@ export class ShengjiUI {
       }
     }
 
-    const lift = isPhone ? 12 : 16;
-    const rowOverlap = rows.length === 3 ? Math.round(cardH * 0.56) : Math.round(cardH * 0.62);
-    const totalH = lift + cardH + (rows.length - 1) * rowOverlap + 6;
-    const newSet = new Set(st.phase === 'burying' && st.dealerSeat === 0 ? st.bottomNewIds : []);
+    const reservedRows = Math.max(rows.length, minRows);
+    const rowOverlap = reservedRows === 3 ? Math.round(cardH * 0.56) : Math.round(cardH * 0.62);
+    const totalH = topPad + cardH + (reservedRows - 1) * rowOverlap + 6;
+    const isBuryMe = st.phase === 'burying' && st.dealerSeat === 0;
+    const newIds = isBuryMe ? st.bottomNewIds : [];
     const showPt = storage.prefs.sjShowPoints;
 
+    // 手牌结构与尺寸未变时（如 AI 出牌、点提示/重选），仅原地同步选中态，彻底避免整排重建闪烁
+    const handKey = `${wrapW}|${isShortH ? 1 : 0}|${large ? 1 : 0}|${showPt ? 1 : 0}|${st.level}|${tr}|${reservedRows}|${newIds.join(',')}|${sorted.map((c) => c.id).join(',')}`;
+    if (handKey === this._lastHandKey) {
+      this._syncHandSelection();
+      return;
+    }
+    this._lastHandKey = handKey;
+
+    const newSet = new Set(newIds);
     wrap.style.setProperty('--sj-cw', `${cardW}px`);
     wrap.style.setProperty('--sj-ch', `${cardH}px`);
     wrap.style.setProperty('--sj-lift', `${lift}px`);
@@ -1299,8 +1532,10 @@ export class ShengjiUI {
         gGap = Math.max(2, gGap * 0.5);
         step = Math.max(12, (availW - cardW - gaps * gGap) / (rCards.length - 1));
       }
-      const rowW = cardW + Math.max(0, rCards.length - 1) * step + gaps * gGap;
-      const topY = lift + ri * rowOverlap;
+      // 使用整数像素定位居中（不用 transform: translateX(-50%)），避免 Safari 选牌时整排亚像素抖动
+      const rowW = Math.round(cardW + Math.max(0, rCards.length - 1) * step + gaps * gGap);
+      const rowLeft = Math.max(0, Math.round((wrapW - rowW) / 2));
+      const topY = topPad + ri * rowOverlap;
 
       let x = 0;
       let rHtml = '';
@@ -1313,10 +1548,10 @@ export class ShengjiUI {
         const lv = c.suit !== 'J' && c.rank === st.level;
         const sel = this.selected.has(c.id);
         const isBot = newSet.has(c.id);
-        rHtml += `<div class="pcard is-hand sj-card ${suitClass(c.suit, c.rank)}${t ? ' is-trump' : ''}${sel ? ' is-selected' : ''}" data-cid="${c.id}" style="left:${x.toFixed(1)}px;z-index:${i + 1}" role="button" aria-pressed="${sel}" aria-label="${cardAriaLabel(c)}">${renderCardInner(c, { layout: 'hand', isTrump: t, isLevel: lv, showPoints: showPt, isBottomNew: isBot })}</div>`;
+        rHtml += `<div class="pcard is-hand sj-card ${suitClass(c.suit, c.rank)}${t ? ' is-trump' : ''}${sel ? ' is-selected' : ''}" data-cid="${c.id}" style="left:${Math.round(x)}px;z-index:${i + 1}" role="button" aria-pressed="${sel}" aria-label="${cardAriaLabel(c)}">${renderCardInner(c, { layout: 'hand', isTrump: t, isLevel: lv, showPoints: showPt, isBottomNew: isBot })}</div>`;
         x += step;
       }
-      html += `<div class="sj-hand-row" style="width:${rowW.toFixed(1)}px;height:${cardH}px;top:${topY}px;z-index:${ri + 1}">${rHtml}</div>`;
+      html += `<div class="sj-hand-row" style="left:${rowLeft}px;width:${rowW}px;height:${cardH}px;top:${topY}px;z-index:${ri + 1}">${rHtml}</div>`;
     });
 
     wrap.innerHTML = html;
@@ -1352,9 +1587,17 @@ export class ShengjiUI {
     if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
     const cardEl = e.target.closest('.sj-card');
     if (!cardEl) return;
+    if (e.cancelable) e.preventDefault();
     const id = Number(cardEl.dataset.cid);
     const mode = !this.selected.has(id);
-    this.swipe = { pointerId: e.pointerId, mode, visited: new Set([id]) };
+    this.swipe = {
+      pointerId: e.pointerId,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      visited: new Set([id]),
+    };
     this._applyCardSelect(cardEl, mode);
     this._renderActions();
     window.addEventListener('pointermove', this._onSwipeMove, { passive: false });
@@ -1365,7 +1608,12 @@ export class ShengjiUI {
   _handleSwipeMove(e) {
     const sw = this.swipe;
     if (!sw || e.pointerId !== sw.pointerId) return;
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
+    // 超过 10px 才进入滑动连选，避免单点时手指轻微晃动误带起邻牌
+    if (!sw.moved) {
+      if (Math.hypot(e.clientX - sw.startX, e.clientY - sw.startY) < 10) return;
+      sw.moved = true;
+    }
     const hit = document.elementFromPoint(e.clientX, e.clientY);
     const cardEl = hit?.closest?.('.sj-card');
     if (!cardEl || !this.el.handWrap.contains(cardEl)) return;
