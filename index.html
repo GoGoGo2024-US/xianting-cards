@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="emerald" data-back="jade" data-four-color="false" data-large-text="false">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#163F30" id="meta-theme-color">
+  <meta name="description" content="闲庭纸牌 — 温润护眼、纯离线无广告的单机纸牌合集，支持蜘蛛纸牌与两副牌升级（80分/拖拉机），均提供 5 档难度。">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="闲庭纸牌">
+  <title>闲庭纸牌 — 蜘蛛纸牌与升级</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+  <link rel="apple-touch-icon" sizes="167x167" href="./icons/apple-touch-icon-167.png">
+  <link rel="apple-touch-icon" sizes="152x152" href="./icons/apple-touch-icon-152.png">
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <div class="table-frame" id="app-shell">
+    <div class="felt-grain" aria-hidden="true"></div>
+
+    <main id="view-lobby" class="view is-active" aria-label="游戏大厅"></main>
+    <section id="view-spider" class="view" aria-label="蜘蛛纸牌" hidden></section>
+    <section id="view-shengji" class="view" aria-label="升级八十分" hidden></section>
+
+    <div id="modal-root" class="modal-root" hidden></div>
+    <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+    <div id="confetti-root" class="confetti-root" aria-hidden="true"></div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
