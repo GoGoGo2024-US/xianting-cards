@@ -1,0 +1,17 @@
+{
+  "name": "xianting-cards",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "闲庭纸牌 — 温润雅致的离线单机纸牌合集，支持蜘蛛纸牌（5档难度）与升级/80分拖拉机（两副牌，5档AI难度）。",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node scripts/test-rules.mjs",
+    "bench:ai": "node scripts/bench-ai.mjs",
+    "bench:spider": "node scripts/bench-spider.mjs",
+    "icons": "python3 scripts/make-icons.py"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
