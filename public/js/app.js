@@ -458,8 +458,8 @@ function openSettingsModal() {
         </label>
         <div class="toggle-row">
           <div class="tr-text">
-            <span class="tr-title">升级 · 出牌节奏</span>
-            <span class="tr-sub">调整发牌与电脑出牌、收牌等待速度</span>
+            <span class="tr-title">升级 · 发牌与出牌节奏</span>
+            <span class="tr-sub">调整发牌、亮主等待与电脑出牌速度（发牌中可随时暂停或一键发完）</span>
           </div>
           <div class="mini-seg" id="set-speed">
             ${[['slow', '舒缓'], ['normal', '适中'], ['fast', '轻快']].map(([id, lbl]) =>

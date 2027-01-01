@@ -244,6 +244,7 @@ export function uiIcon(name, size = 18) {
     crown: '<path d="M3.5 18h17l1.2-9-5 3.6L12 5l-4.7 7.6-5-3.6 1.2 9z" fill="currentColor"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>',
     play: '<path d="M8 5.2v13.6l10.5-6.8L8 5.2z" fill="currentColor"/>',
+    pause: '<rect x="6.5" y="5.5" width="4" height="13" rx="1" fill="currentColor"/><rect x="13.5" y="5.5" width="4" height="13" rx="1" fill="currentColor"/>',
     fast: '<path d="M5 6l7 6-7 6V6zm8 0l7 6-7 6V6z" fill="currentColor"/>',
   };
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${m[name] || ''}</svg>`;
